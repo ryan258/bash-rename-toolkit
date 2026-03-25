@@ -1,0 +1,14 @@
+# History directory
+.bash-rename-toolkit/
+
+# Test artifacts
+*.tmp
+
+# Editor files
+*~
+.*.swp
+.*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
