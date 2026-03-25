@@ -63,7 +63,7 @@ A Bash toolkit for batch-renaming files with undo support.
 - `suffix:string` - Add suffix to filename (before extension)
 - `ext:extension` - Change file extension
 - `lower` - Convert filename to lowercase
-- `undo` - Convert filename to undo (uppercase)
+- `upper` - Convert filename to uppercase
 
 ## Testing
 
@@ -71,4 +71,3 @@ Run the test suite:
 ```bash
 ./tests/test-rename.sh
 ```
- handlers
