@@ -8,7 +8,8 @@ set -euo pipefail
 
 # Configuration
 # The undo script reads the notebook of past renames from this folder.
-HISTORY_DIR="${HOME}/.bash-rename-toolkit/history"
+HISTORY_DIR="${BASH_RENAME_HISTORY_DIR:-${HOME}/.bash-rename-toolkit/history}"
+BASE_DIR=""
 
 # Function to display usage
 # This explains how to use the undo tool.
@@ -21,7 +22,8 @@ Undo a rename operation.
 If no operation_id is provided, undoes the most recent operation.
 
 Options:
-    -h, --help   Show this help message
+    -h, --help       Show this help message
+    --base-dir DIR   Original directory for legacy relative-path history
 
 Examples:
     $(basename "$0")          # Undo last operation
@@ -34,16 +36,33 @@ EOF
 # Parse arguments
 # If the user gives an operation ID, we will undo that exact rename job.
 # If not, we will look for the newest one.
-if [[ $# -gt 0 ]]; then
-    case $1 in
-        -h|--help)
-            usage
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage ;;
+        --base-dir)
+            if [[ -z "${2:-}" || ! -d "$2" || "$2" == *$'\n'* ]]; then
+                echo "Error: --base-dir requires an existing directory without newlines." >&2
+                exit 1
+            fi
+            BASE_DIR=$(cd -P -- "$2" && pwd -P && printf '.')
+            BASE_DIR="${BASE_DIR%.}"
+            BASE_DIR="${BASE_DIR%$'\n'}"
+            if [[ "$BASE_DIR" == *$'\n'* ]]; then
+                echo "Error: --base-dir resolves to a directory containing a newline." >&2
+                exit 1
+            fi
+            shift 2
             ;;
         *)
+            if [[ -n "${OPERATION_ID:-}" || ! "$1" =~ ^[A-Za-z0-9_-]+$ ]]; then
+                echo "Error: Invalid or extra operation ID." >&2
+                exit 1
+            fi
             OPERATION_ID="$1"
+            shift
             ;;
     esac
-fi
+done
 
 # Get the operation to undo
 if [[ -z "${OPERATION_ID:-}" ]]; then
@@ -54,7 +73,16 @@ if [[ -z "${OPERATION_ID:-}" ]]; then
         exit 1
     fi
     # ls -t sorts by time, so the newest history file comes first.
-    OPERATION_ID=$(ls -t "$HISTORY_DIR" 2>/dev/null | head -n1 | sed 's/\.log$//')
+    latest=""
+    # macOS Bash 3.2's -nt comparison loses subsecond ordering. Let ls sort
+    # exact mtimes, consuming all output so pipefail cannot turn head/SIGPIPE
+    # into a false failure when there are many history entries.
+    while IFS= read -r candidate; do
+        if [[ -z "$latest" && -f "$candidate" ]]; then latest="$candidate"; fi
+    done < <(LC_ALL=C command ls -1t "$HISTORY_DIR"/*.log 2>/dev/null)
+    OPERATION_ID="$(basename "${latest:-none}")"
+    OPERATION_ID="${OPERATION_ID%.log}"
+    if [[ -z "$latest" ]]; then OPERATION_ID=""; fi
     if [[ -z "$OPERATION_ID" ]]; then
         echo "Error: No operations found to undo" >&2
         exit 1
@@ -82,9 +110,28 @@ echo "---"
 # line 1: where the file used to be
 # line 2: where the file was renamed to
 lines=()
-while IFS= read -r line; do
+while IFS= read -r line || [[ -n "$line" ]]; do
     lines+=("$line")
 done < "$HISTORY_FILE"
+# Validate the whole record before moving anything. Legacy history does not
+# identify its original directory; require the caller to name it explicitly.
+if [[ ${#lines[@]} -eq 0 || $((${#lines[@]} % 2)) -ne 0 ]]; then
+    echo "Error: Empty or incomplete history; preserved without changes: $HISTORY_FILE" >&2
+    exit 1
+fi
+for ((i=0; i<${#lines[@]}; i++)); do
+    if [[ -z "${lines[$i]}" ]]; then
+        echo "Error: Invalid empty history path; history preserved." >&2
+        exit 1
+    fi
+    if [[ "${lines[$i]}" != /* ]]; then
+        if [[ -z "$BASE_DIR" ]]; then
+            echo "Error: Legacy relative history requires --base-dir ORIGINAL_DIRECTORY; history preserved." >&2
+            exit 1
+        fi
+        lines[$i]="$BASE_DIR/${lines[$i]}"
+    fi
+done
 # Count problems so we can tell the user if something was only partly fixed.
 undo_errors=0
 # If some files cannot be restored yet, we save just those unfinished pairs here.
@@ -95,9 +142,9 @@ for ((i=${#lines[@]}-2; i>=0; i-=2)); do
     # Pull one old/new pair out of the history notebook.
     old_path="${lines[$i]}"
     new_path="${lines[$((i+1))]}"
-    if [[ -e "$new_path" ]]; then
+    if [[ -e "$new_path" || -L "$new_path" ]]; then
         # Safety check: never overwrite a file that now lives at the old path.
-        if [[ -e "$old_path" ]]; then
+        if [[ -e "$old_path" || -L "$old_path" ]]; then
             echo "Warning: Original path already exists, skipping to avoid data loss: $old_path" >&2
             undo_errors=$((undo_errors + 1))
             # Keep this unfinished pair so the user can try again later.
@@ -115,6 +162,13 @@ for ((i=${#lines[@]}-2; i>=0; i-=2)); do
         # If the renamed file is gone already, we cannot restore it.
         echo "Warning: File not found: $new_path" >&2
         undo_errors=$((undo_errors + 1))
+        # Missing renamed data may reappear after an external restore; never
+        # discard the only undo record merely because it is unavailable now.
+        if [[ ${#remaining_lines[@]} -eq 0 ]]; then
+            remaining_lines=("$old_path" "$new_path")
+        else
+            remaining_lines=("$old_path" "$new_path" "${remaining_lines[@]}")
+        fi
     fi
 done
 
@@ -124,7 +178,17 @@ if [[ ${#remaining_lines[@]} -eq 0 ]]; then
     rm "$HISTORY_FILE"
 else
     # Otherwise, rewrite the history file so it only contains the still-broken parts.
-    printf '%s\n' "${remaining_lines[@]}" > "$HISTORY_FILE"
+    pending=$(mktemp "${HISTORY_FILE}.tmp.XXXXXX")
+    if ! printf '%s\n' "${remaining_lines[@]}" > "$pending"; then
+        rm -f "$pending"
+        echo "Error: Could not update undo history; original history preserved." >&2
+        exit 1
+    fi
+    if ! mv "$pending" "$HISTORY_FILE"; then
+        rm -f "$pending"
+        echo "Error: Could not publish updated history; original history preserved." >&2
+        exit 1
+    fi
 fi
 
 echo "---"

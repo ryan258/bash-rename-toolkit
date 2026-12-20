@@ -13,7 +13,7 @@ set -euo pipefail
 # Configuration
 # HOME is the user's personal folder.
 # We keep our undo notes in a hidden folder inside HOME.
-HISTORY_DIR="${HOME}/.bash-rename-toolkit/history"
+HISTORY_DIR="${BASH_RENAME_HISTORY_DIR:-${HOME}/.bash-rename-toolkit/history}"
 
 # Default options
 # Start with simple default settings, then change them if the user asks.
@@ -161,39 +161,39 @@ apply_pattern() {
                 exit 1
             fi
             # echo sends the current file name into sed, which prints the new one.
-            echo "$basename" | sed "${pattern}"
+            printf '%s\n' "$basename" | sed "${pattern}"
             ;;
         prefix:*)
             # Add text to the front, like "IMG_photo.jpg".
             local prefix="${pattern#prefix:}"
-            echo "${prefix}${basename}"
+            printf '%s\n' "${prefix}${basename}"
             ;;
         suffix:*)
             # Add text near the end.
             # If there is an extension, keep the extension at the very end.
             local suffix="${pattern#suffix:}"
             if [[ -n "$ext" ]]; then
-                echo "${name}${suffix}.${ext}"
+                printf '%s\n' "${name}${suffix}.${ext}"
             else
-                echo "${basename}${suffix}"
+                printf '%s\n' "${basename}${suffix}"
             fi
             ;;
         ext:*)
             # Swap the extension, like changing ".jpg" into ".png".
             local new_ext="${pattern#ext:}"
             if [[ -n "$ext" ]]; then
-                echo "${name}.${new_ext}"
+                printf '%s\n' "${name}.${new_ext}"
             else
-                echo "${basename}.${new_ext}"
+                printf '%s\n' "${basename}.${new_ext}"
             fi
             ;;
         lower)
             # Turn capital letters into lowercase letters.
-            echo "$basename" | tr '[:upper:]' '[:lower:]'
+            printf '%s\n' "$basename" | tr '[:upper:]' '[:lower:]'
             ;;
         upper)
             # Turn lowercase letters into capital letters.
-            echo "$basename" | tr '[:lower:]' '[:upper:]'
+            printf '%s\n' "$basename" | tr '[:lower:]' '[:upper:]'
             ;;
         *)
             # If we do not recognize the rule, stop and explain why.
@@ -206,6 +206,15 @@ apply_pattern() {
 # Main renaming logic
 # main is the "do the job" function.
 main() {
+    # Newline-delimited history cannot represent newline names. Refuse the
+    # complete input batch before any mutation rather than producing bad undo data.
+    local input
+    for input in "$@" "$PATTERN"; do
+        if [[ "$input" == *$'\n'* ]]; then
+            echo "Error: Newlines in paths or patterns are not supported; nothing renamed." >&2
+            return 1
+        fi
+    done
     # Only real rename runs need the undo-history folder.
     if [[ "$DRY_RUN" == false ]]; then
         ensure_history_dir
@@ -222,19 +231,34 @@ main() {
     # "$@" means "all the file names the user gave us."
     for file in "$@"; do
         # Skip missing files instead of crashing the whole batch.
-        if [[ ! -e "$file" ]]; then
+        if [[ ! -e "$file" && ! -L "$file" ]]; then
             echo "Warning: File not found: $file" >&2
             continue
         fi
         
         # Ask apply_pattern what the new file name should be.
-        local new_name
-        if ! new_name=$(apply_pattern "$file" "$PATTERN"); then
-            exit 1
-        fi
-        # old_path is the current full path. new_path is where the file should go.
         local old_path="$file"
-        local new_path="$(dirname "$file")/$new_name"
+        if [[ "$old_path" != /* ]]; then old_path="$PWD/$old_path"; fi
+        # Keep the physical parent (including trailing characters) before
+        # checking the history format's supported-path boundary.
+        local parent
+        parent=$(cd -P -- "$(dirname "$old_path")" && pwd -P && printf '.')
+        parent="${parent%.}"
+        parent="${parent%$'\n'}"
+        if [[ "$parent" == *$'\n'* ]]; then
+            echo "Error: Newlines in directory paths are not supported; nothing renamed for this file." >&2
+            return 1
+        fi
+        old_path="$parent/$(basename "$old_path")"
+        local new_name
+        if ! new_name=$(apply_pattern "$old_path" "$PATTERN"); then
+            return 1
+        fi
+        if [[ -z "$new_name" || "$new_name" == */* || "$new_name" == *$'\n'* ]]; then
+            echo "Error: A pattern must produce one nonempty filename without slashes or newlines." >&2
+            return 1
+        fi
+        local new_path="$parent/$new_name"
         
         # Skip if name unchanged
         # If the rule does not change the name, there is no reason to move the file.
@@ -245,7 +269,7 @@ main() {
         
         # Check for conflicts
         # We do not want to accidentally land on top of another real file.
-        if [[ -e "$new_path" ]]; then
+        if [[ -e "$new_path" || -L "$new_path" ]]; then
             echo "Warning: Target already exists: $new_path" >&2
             continue
         fi
@@ -265,7 +289,7 @@ main() {
                 exit 1
             fi
             # mv is the command that actually moves or renames the file.
-            mv "$file" "$new_path"
+            mv "$old_path" "$new_path"
         fi
     done
     

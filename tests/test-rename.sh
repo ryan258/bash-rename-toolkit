@@ -26,11 +26,12 @@ TESTS_FAILED=0
 
 # Create temporary test directory and isolate from user's real history
 # mktemp -d makes a brand-new throwaway folder for this test run.
-# We also point HOME there so our tests never touch the user's real undo history.
+# A separate history root keeps every fixture away from the user's undo history.
 TEST_DIR=$(mktemp -d)
-export HOME="$TEST_DIR"
+HISTORY_ROOT=$(mktemp -d)
+export BASH_RENAME_HISTORY_DIR="$HISTORY_ROOT/history"
 # trap means "when this script exits, run this cleanup command."
-trap 'rm -rf "$TEST_DIR"' EXIT
+trap 'rm -rf "$TEST_DIR" "$HISTORY_ROOT"' EXIT
 
 echo "Running tests in: $TEST_DIR"
 echo "---"
@@ -236,20 +237,21 @@ assert_file_contains "recreated file preserved after undo" "$TEST_DIR/myfile.txt
 # Test 12: Undo with no history directory shows error
 # With a brand-new HOME, there should be nothing to undo.
 echo -e "\nTest Group: Undo Edge Cases"
-SAVED_HOME="$HOME"
-export HOME=$(mktemp -d)
+SAVED_HISTORY_DIR="$BASH_RENAME_HISTORY_DIR"
+EMPTY_HISTORY_ROOT=$(mktemp -d)
+export BASH_RENAME_HISTORY_DIR="$EMPTY_HISTORY_ROOT/history"
 run_test "undo with no history directory" "$BIN_DIR/undo-rename.sh" 1
-rm -rf "$HOME"
-export HOME="$SAVED_HOME"
+rm -rf "$EMPTY_HISTORY_ROOT"
+export BASH_RENAME_HISTORY_DIR="$SAVED_HISTORY_DIR"
 
 # Test 13: Partial undo can be retried cleanly after resolving conflicts
 # This checks a two-step story:
 # 1. One file cannot be restored right away.
 # 2. After the conflict is fixed, a second undo should finish the job.
 echo -e "\nTest Group: Undo Retry"
-SAVED_HOME="$HOME"
+SAVED_HISTORY_DIR="$BASH_RENAME_HISTORY_DIR"
 RETRY_HOME=$(mktemp -d)
-export HOME="$RETRY_HOME"
+export BASH_RENAME_HISTORY_DIR="$RETRY_HOME/history"
 cd "$TEST_DIR"
 rm -f "$TEST_DIR"/*
 echo "one" > "$TEST_DIR/one.txt"
@@ -265,21 +267,21 @@ run_test "retry undo completes after conflict is cleared" "$BIN_DIR/undo-rename.
 assert_file_exists "first file restored after retry" "$TEST_DIR/one.txt"
 assert_file_not_exists "pending renamed file removed after retry" "$TEST_DIR/x_one.txt"
 rm -rf "$RETRY_HOME"
-export HOME="$SAVED_HOME"
+export BASH_RENAME_HISTORY_DIR="$SAVED_HISTORY_DIR"
 
 # Test 14: Help and dry-run work with read-only HOME
 # Even when the history folder cannot be created, read-only actions should still work.
 echo -e "\nTest Group: Read-Only Home"
 READONLY_HOME=$(mktemp -d)
 chmod 555 "$READONLY_HOME"
-export HOME="$READONLY_HOME"
+export BASH_RENAME_HISTORY_DIR="$READONLY_HOME/history"
 touch "$TEST_DIR/readonly.txt"
 run_test "help works with read-only home" "$BIN_DIR/rename-files.sh --help" 0
 run_test "dry-run works with read-only home" "$BIN_DIR/rename-files.sh -n -p 'prefix:x_' readonly.txt" 0
 assert_file_exists "dry-run leaves file unchanged with read-only home" "$TEST_DIR/readonly.txt"
 chmod 755 "$READONLY_HOME"
 rm -rf "$READONLY_HOME"
-export HOME="$SAVED_HOME"
+export BASH_RENAME_HISTORY_DIR="$SAVED_HISTORY_DIR"
 
 # Summary
 # At the end, print the scoreboard.
