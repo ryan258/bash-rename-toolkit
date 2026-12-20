@@ -71,3 +71,8 @@ Run the test suite:
 ```bash
 ./tests/test-rename.sh
 ```
+## Recoverable rename history
+
+New operations record absolute physical paths, so undo works from another directory. Newlines in paths/patterns and generated path separators are rejected because the history format cannot represent them. Missing renamed files and conflicts remain pending in the history for a later retry; malformed/partial logs are left untouched.
+
+Older relative-path logs are preserved. Use `undo-rename.sh --base-dir /original/directory OPERATION_ID` to recover one explicitly; the tool does not guess which directory the old record meant. `BASH_RENAME_HISTORY_DIR` can select a separate history location for isolated tests without changing the normal default under your home directory.
